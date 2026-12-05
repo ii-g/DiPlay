@@ -1,9 +1,21 @@
 package com.shilapi.xcertplay.media
 
+import java.util.concurrent.atomic.AtomicLong
+
 /** Diagnostic link between the touch uplink and the next video frame, read by [VideoStats]. */
 internal object TouchLatencyProbe {
     @Volatile private var pendingTouchNs = 0L
     @Volatile var maxSendNs = 0L
+    private val maxQueueWaitNs = AtomicLong(0)
+
+    fun onQueueWait(ns: Long) {
+        var previous = maxQueueWaitNs.get()
+        while (ns > previous && !maxQueueWaitNs.compareAndSet(previous, ns)) {
+            previous = maxQueueWaitNs.get()
+        }
+    }
+
+    fun takeQueueWaitMaxNs(): Long = maxQueueWaitNs.getAndSet(0)
 
     fun onTouchSent(sentAtNs: Long, sendDurationNs: Long) {
         if (pendingTouchNs == 0L) pendingTouchNs = sentAtNs

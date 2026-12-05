@@ -647,7 +647,11 @@ class CarPlayController(
     }
 
     /** A queued move that a newer move of the same fingers may still overwrite. */
-    private class PendingMove(val session: AirPlaySession, var contacts: List<AirPlayContact>)
+    private class PendingMove(
+        val session: AirPlaySession,
+        var contacts: List<AirPlayContact>,
+        var queuedNs: Long,
+    )
 
     private val touchLock = Any()
     private var lastTouch: List<AirPlayContact>? = null
@@ -672,18 +676,25 @@ class CarPlayController(
                     previous?.filter { it.down }?.map { it.id }?.toSet() == contacts.map { it.id }.toSet()
                 lastTouch = contacts
                 val pending = pendingMove
+                val queuedNs = System.nanoTime()
                 if (isMove && pending != null && pending.session === session) {
                     pending.contacts = contacts
+                    pending.queuedNs = queuedNs
                     return true
                 }
                 if (!isMove) {
                     pendingMove = null
-                    touchExecutor.execute { session.sendTouch(contacts) }
+                    touchExecutor.execute {
+                        com.shilapi.xcertplay.media.TouchLatencyProbe.onQueueWait(System.nanoTime() - queuedNs)
+                        session.sendTouch(contacts)
+                    }
                 } else {
-                    val move = PendingMove(session, contacts)
+                    val move = PendingMove(session, contacts, queuedNs)
                     touchExecutor.execute {
                         val latest = synchronized(touchLock) {
                             if (pendingMove === move) pendingMove = null
+                            // Measure from the newest coalesced move, not the obsolete first position.
+                            com.shilapi.xcertplay.media.TouchLatencyProbe.onQueueWait(System.nanoTime() - move.queuedNs)
                             move.contacts
                         }
                         session.sendTouch(latest)

@@ -1569,6 +1569,7 @@ private class VideoDecoder(
     private fun feed(nalus: ByteArray, receivedNs: Long, presentNs: Long = 0L) {
         val config = lastConfig ?: return
         if (outputSurface == null) return
+        val queueNs = (System.nanoTime() - receivedNs).coerceAtLeast(0L)
         val annexBSize = MediaCodecSupport.annexBSize(nalus)
         if (annexBSize == 0) { recover("invalid video access unit"); return }
         // Preserve the existing random-access check while recovering. Steady-state frames
@@ -1596,10 +1597,12 @@ private class VideoDecoder(
                 "video decoder first input avcc=${nalus.size} annexB=$annexBSize",
             )
         }
+        val inputWaitStart = System.nanoTime()
         val index = DecoderInputPump.acquire(
             running = { running }, drain = { if (outputThread == null) drainOutput(codec) },
             dequeue = { codec.dequeueInputBuffer(INPUT_TIMEOUT_US) },
         )
+        stats.onInputWait(queueNs, System.nanoTime() - inputWaitStart)
         if (index < 0) {
             dropMtkTuning("video decoder input stalled")
             dropMtkCodec2LowLatency("video decoder input stalled")
@@ -1701,6 +1704,7 @@ private class VideoDecoder(
                     stats.onPacingDelay(delay.nanos)
                     localNs + delay.nanos
                 } else 0L
+                val releaseStart = System.nanoTime()
                 if (targetNs - now in 1..MAX_PACING_AHEAD_NS) {
                     codec.releaseOutputBuffer(index, targetNs)
                 } else {
@@ -1708,6 +1712,7 @@ private class VideoDecoder(
                     codec.releaseOutputBuffer(index, render)
                 }
                 if (shown) {
+                    stats.onOutputRelease(System.nanoTime() - releaseStart)
                     stats.onRendered()
                     liveRendered.incrementAndGet()
                 }
