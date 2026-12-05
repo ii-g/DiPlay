@@ -2,6 +2,7 @@ package com.shilapi.xcertplay.media
 
 import com.shilapi.xcertplay.airplay.VideoCodec
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 
 /**
  * Pure byte helpers that convert the CarPlay screen/audio payloads into the
@@ -58,43 +59,52 @@ object MediaCodecSupport {
         return output.toByteArray()
     }
 
-    /** Converts CarPlay's length-prefixed NAL units into an Annex B byte stream. */
-    fun toAnnexB(lengthPrefixed: ByteArray): ByteArray {
-        if (lengthPrefixed.size >= 4 &&
-            lengthPrefixed[0] == 0.toByte() &&
-            lengthPrefixed[1] == 0.toByte() &&
-            lengthPrefixed[2] == 0.toByte() &&
-            lengthPrefixed[3] == 1.toByte()
-        ) {
-            return lengthPrefixed
-        }
+    private fun startsWithAnnexB(source: ByteArray): Boolean =
+        source.size >= 4 && source[0] == 0.toByte() && source[1] == 0.toByte() &&
+            source[2] == 0.toByte() && source[3] == 1.toByte()
 
-        var inputOffset = 0
-        var outputSize = 0
-        while (inputOffset + 4 <= lengthPrefixed.size) {
-            val length = readU32Be(lengthPrefixed, inputOffset)
-            inputOffset += 4
-            if (length <= 0 || length > lengthPrefixed.size - inputOffset) return ByteArray(0)
-            if (length > Int.MAX_VALUE - outputSize - START_CODE.size) return ByteArray(0)
-            outputSize += START_CODE.size + length
-            inputOffset += length
-        }
-        if (outputSize == 0 || inputOffset != lengthPrefixed.size) return ByteArray(0)
-
-        val output = ByteArray(outputSize)
+    /**
+     * Validate the complete length-prefixed access unit before acquiring a codec input slot.
+     * Four-byte lengths and start codes occupy the same space. Preserve Annex B passthrough.
+     */
+    internal fun annexBSize(source: ByteArray): Int {
+        if (startsWithAnnexB(source)) return source.size
         var offset = 0
-        var outputOffset = 0
-        while (offset + 4 <= lengthPrefixed.size) {
-            val length = readU32Be(lengthPrefixed, offset)
+        while (source.size - offset >= 4) {
+            val length = readU32Be(source, offset)
             offset += 4
-            if (length <= 0 || offset + length > lengthPrefixed.size) break
-            START_CODE.copyInto(output, outputOffset)
-            outputOffset += START_CODE.size
-            lengthPrefixed.copyInto(output, outputOffset, offset, offset + length)
-            outputOffset += length
+            if (length <= 0 || length > source.size - offset) return 0
             offset += length
         }
-        return output
+        return if (offset == source.size) offset else 0
+    }
+
+    /**
+     * Write an access unit already validated by [annexBSize] into its destination.
+     * The source must remain unchanged between validation and this call.
+     */
+    internal fun putValidatedAnnexB(source: ByteArray, destination: ByteBuffer) {
+        require(destination.remaining() >= source.size)
+        if (startsWithAnnexB(source)) {
+            destination.put(source)
+            return
+        }
+        var offset = 0
+        while (offset < source.size) {
+            val length = readU32Be(source, offset)
+            offset += 4
+            destination.put(START_CODE)
+            destination.put(source, offset, length)
+            offset += length
+        }
+    }
+
+    /** Converts CarPlay's length-prefixed NAL units into an Annex B byte stream. */
+    fun toAnnexB(lengthPrefixed: ByteArray): ByteArray {
+        val size = annexBSize(lengthPrefixed)
+        if (size == 0) return ByteArray(0)
+        if (startsWithAnnexB(lengthPrefixed)) return lengthPrefixed
+        return ByteArray(size).also { putValidatedAnnexB(lengthPrefixed, ByteBuffer.wrap(it)) }
     }
 
     /** IDR (AVC) or IRAP (HEVC) starts an independently decodable reference chain. */

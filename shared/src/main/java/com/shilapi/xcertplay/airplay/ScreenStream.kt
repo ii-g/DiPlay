@@ -89,9 +89,10 @@ class ScreenStream(
         val stats = StreamReceiveStats("video", onDiagnostic)
         try {
             val input = sock.getInputStream()
+            // Header processing/decryption is synchronous; the listener receives no header reference.
+            val header = ByteArray(HEADER_LEN)
             while (!closed.get()) {
                 stats.reading()
-                val header = ByteArray(HEADER_LEN)
                 val headerBytes = readFully(input, header)
                 if (headerBytes < HEADER_LEN) {
                     if (headerBytes > 0) reason = StreamEndDiagnostics.screenPeerEofInside("header", headerBytes, HEADER_LEN)

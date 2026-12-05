@@ -6,6 +6,7 @@ import org.junit.Test
 import com.shilapi.xcertplay.airplay.VideoCodec
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
+import java.nio.ByteBuffer
 
 class MediaCodecSupportTest {
     @Test fun truncatedAccessUnitIsRejectedInsteadOfSubmittingItsValidPrefix() {
@@ -76,6 +77,46 @@ class MediaCodecSupportTest {
     @Test
     fun anOversizeAccessUnitIsRefusedInsteadOfWrappingTheLength() {
         assertEquals(0, MediaCodecSupport.adtsFrame(ByteArray(8_185), 48_000, 2).size)
+    }
+
+    @Test fun directConversionMatchesArrayConversionForAvccAndAnnexB() {
+        val avcc = byteArrayOf(0, 0, 0, 2, 0x65, 7, 0, 0, 0, 3, 0x41, 8, 9)
+        val annexB = byteArrayOf(0, 0, 0, 1, 0x65, 7, 0, 0, 0, 1, 0x41, 8, 9)
+        for (source in listOf(avcc, annexB)) {
+            val original = source.copyOf()
+            val size = MediaCodecSupport.annexBSize(source)
+            assertEquals(annexB.size, size)
+            val destination = ByteBuffer.allocateDirect(size + 2)
+            destination.position(1)
+            MediaCodecSupport.putValidatedAnnexB(source, destination)
+            assertEquals(size + 1, destination.position())
+            destination.position(1)
+            val actual = ByteArray(size)
+            destination.get(actual)
+            assertArrayEquals(annexB, actual)
+            assertArrayEquals(original, source)
+        }
+    }
+
+    @Test fun validationRejectsInvalidLengthsAndTruncatedAccessUnits() {
+        for (source in listOf(
+            byteArrayOf(), byteArrayOf(0, 0, 0),
+            byteArrayOf(0, 0, 0, 0),
+            byteArrayOf(-1, -1, -1, -1, 7),
+            byteArrayOf(0, 0, 0, 2, 0x65),
+            byteArrayOf(0, 0, 0, 2, 0x65, 7, 0),
+        )) assertEquals(0, MediaCodecSupport.annexBSize(source))
+    }
+
+    @Test fun directConversionChecksCapacityBeforeWriting() {
+        val source = byteArrayOf(0, 0, 0, 2, 0x65, 7)
+        val destination = ByteBuffer.allocate(source.size - 1)
+        try {
+            MediaCodecSupport.putValidatedAnnexB(source, destination)
+            org.junit.Assert.fail("expected capacity failure")
+        } catch (_: IllegalArgumentException) {
+            assertEquals(0, destination.position())
+        }
     }
 
     private fun hevcRecord(vararg parameterSets: ByteArray): ByteArray {

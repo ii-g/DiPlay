@@ -94,6 +94,33 @@ class VideoStatsTest {
         assertTrue(line, line.endsWith(" touchSendMax=0ms"))
     }
 
+    @Test fun pipelineStagesAreMeasuredSeparatelyAndResetEachWindow() {
+        stats.onReceived(1000)
+        stats.onInputWait(10 * ms, 2 * ms)
+        stats.onInputWait(30 * ms, 6 * ms)
+        stats.onOutputRelease(3 * ms)
+        clock += 5_000 * ms
+        val line = stats.logIfDue()!!
+        assertTrue(line, line.contains("queueWait avg=20ms max=30ms n=2"))
+        assertTrue(line, line.contains("inputWait avg=4ms max=6ms n=2"))
+        assertTrue(line, line.contains("releaseCall avg=3ms max=3ms n=1"))
+        stats.onReceived(1000)
+        clock += 5_000 * ms
+        val next = stats.logIfDue()!!
+        assertFalse(next, next.contains("queueWait"))
+        assertFalse(next, next.contains("inputWait"))
+        assertFalse(next, next.contains("releaseCall"))
+    }
+
+    @Test fun touchQueueWaitMaximumIsConsumedAtomically() {
+        TouchLatencyProbe.takeQueueWaitMaxNs()
+        TouchLatencyProbe.onQueueWait(12 * ms)
+        TouchLatencyProbe.onQueueWait(2 * ms)
+        TouchLatencyProbe.onQueueWait(24 * ms)
+        assertEquals(24 * ms, TouchLatencyProbe.takeQueueWaitMaxNs())
+        assertEquals(0L, TouchLatencyProbe.takeQueueWaitMaxNs())
+    }
+
     @Test fun aJumpOfTheIphoneClockStaysWithinTheReportedRange() {
         window(100) { 10 }
         val line = window(10) { 4_000_000_000L }!!

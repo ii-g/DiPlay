@@ -21,6 +21,38 @@ internal class VideoStats(
     private var decodeSamples = 0
     private var late = 0
     private var pacingDelayNanos = 0L
+    private val queueWait = StageWindow()
+    private val inputWait = StageWindow()
+    private val outputRelease = StageWindow()
+
+    private class StageWindow {
+        private var count = 0
+        private var totalNs = 0L
+        private var maxNs = 0L
+        fun add(ns: Long) {
+            if (ns < 0) return
+            count++
+            totalNs += ns
+            maxNs = maxOf(maxNs, ns)
+        }
+        fun take(label: String): String {
+            if (count == 0) return ""
+            val result = " $label avg=${totalNs / count / 1_000_000}ms max=${maxNs / 1_000_000}ms n=$count"
+            count = 0
+            totalNs = 0
+            maxNs = 0
+            return result
+        }
+    }
+
+    /** Time a frame waited before the worker, plus the wait for an input slot. */
+    @Synchronized fun onInputWait(queueNs: Long, inputNs: Long) {
+        queueWait.add(queueNs)
+        inputWait.add(inputNs)
+    }
+
+    /** Time spent in releaseOutputBuffer, not physical presentation or compositor latency. */
+    @Synchronized fun onOutputRelease(ns: Long) { outputRelease.add(ns) }
     // Arrival minus the iPhone's frame time, per frame. The two clocks share no epoch, so the smallest value of
     // this window and the twelve before it (about a minute) stands for a frame that was not held up.
     private var minTransitNs = Long.MAX_VALUE
@@ -101,14 +133,20 @@ internal class VideoStats(
         if (elapsedNs < WINDOW_NS) return null
         val seconds = elapsedNs / 1e9
         val senderLag = senderLagSummary()
-        if (received == 0 && touchSamples == 0) { windowStartNs = now; return null }
+        val pipeline = queueWait.take("queueWait") + inputWait.take("inputWait") + outputRelease.take("releaseCall")
+        val touchQueueNs = if (label.isEmpty()) TouchLatencyProbe.takeQueueWaitMaxNs() else 0L
+        val touchQueue = if (touchQueueNs > 0) " touchQueueMax=${touchQueueNs / 1_000_000}ms" else ""
+        if (received == 0 && touchSamples == 0 && pipeline.isEmpty() && touchQueue.isEmpty()) {
+            windowStartNs = now
+            return null
+        }
         val touchAvgMs = if (touchSamples == 0) -1 else touchLatencySumNs / touchSamples / 1_000_000
         val line = ("video stats$label rx=%.1ffps shown=%.1ffps maxGap=%dms kbps=%d recoveries=%d " +
             "touch2frame avg=%dms max=%dms n=%d touchSendMax=%dms").format(
             received / seconds, rendered / seconds, maxArrivalGapNs / 1_000_000,
             (bytes * 8 / 1000 / seconds).toLong(), recoveries,
             touchAvgMs, maxTouchLatencyNs / 1_000_000, touchSamples, TouchLatencyProbe.maxSendNs / 1_000_000,
-        ) + decodeSummary() + senderLag
+        ) + decodeSummary() + pipeline + touchQueue + senderLag
         TouchLatencyProbe.maxSendNs = 0
         Log.i(TAG, line)
         windowStartNs = now

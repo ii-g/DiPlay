@@ -2,8 +2,10 @@ package com.shilapi.xcertplay.media
 
 import android.view.Surface
 import com.shilapi.xcertplay.airplay.VideoCodec
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal sealed interface VideoJob {
     data class Config(val codec: VideoCodec, val codecData: ByteArray) : VideoJob
@@ -38,12 +40,17 @@ internal class VideoDecodeQueue(
     private val maxFrames: Int = 60,
     private val maxBytes: Int = 8 * 1024 * 1024,
 ) {
-    private val jobs = LinkedBlockingQueue<VideoJob>()
+    // Queue contents and accounting share one lock, including the blocking consumer.
+    private val lock = ReentrantLock()
+    private val available = lock.newCondition()
+    private val jobs = ArrayDeque<VideoJob>()
+    private var pendingFrames = 0
+    private var pendingBytes = 0L
 
     data class Backlog(val pendingFrames: Int, val newestPendingReceivedNs: Long?)
 
     /** Called by the sole consumer after taking its current frame. Control jobs end this chain. */
-    @Synchronized fun backlogAfterCurrent(): Backlog {
+    fun backlogAfterCurrent(): Backlog = lock.withLock {
         var frames = 0
         var newest: Long? = null
         for (job in jobs) {
@@ -51,53 +58,77 @@ internal class VideoDecodeQueue(
             frames++
             newest = newest?.let { maxOf(it, job.receivedNs) } ?: job.receivedNs
         }
-        return Backlog(frames, newest)
+        Backlog(frames, newest)
     }
 
-    @Synchronized fun offer(job: VideoJob) {
+    fun offer(job: VideoJob) = lock.withLock {
         if (job is VideoJob.Frame) {
-            var frames = 0
-            var bytes = job.nalus.size.toLong()
-            var overflow = maxFrames <= 0 || bytes > maxBytes
-            if (!overflow) for (pending in jobs) {
-                if (pending is VideoJob.Frame) {
-                    frames++
-                    bytes += pending.nalus.size.toLong()
-                    if (frames >= maxFrames || bytes > maxBytes) {
-                        overflow = true
-                        break
-                    }
-                }
-            }
-            if (overflow) {
-                discardFrames()
-                jobs.offer(VideoJob.Resync)
+            val bytes = job.nalus.size.toLong()
+            if (maxFrames <= 0 || pendingFrames >= maxFrames || pendingBytes + bytes > maxBytes) {
+                discardFramesLocked()
+                jobs.addLast(VideoJob.Resync)
+                available.signal()
             }
             // A single oversized frame is also a lost reference chain.
-            if (job.nalus.size > maxBytes) return
+            if (bytes > maxBytes) return@withLock
+            pendingFrames++
+            pendingBytes += bytes
         }
-        jobs.offer(job)
+        jobs.addLast(job)
+        available.signal()
+    }
+
+    private fun accountRemoval(job: VideoJob) {
+        if (job is VideoJob.Frame) {
+            pendingFrames--
+            pendingBytes -= job.nalus.size.toLong()
+        }
     }
 
     /** Drop only the invalidated chain; the next config/surface owns later frames. */
-    @Synchronized fun discardCurrentChain() {
-        val iterator = jobs.iterator()
-        while (iterator.hasNext()) {
-            when (iterator.next()) {
-                is VideoJob.Frame, VideoJob.Resync -> iterator.remove()
-                else -> return
-            }
+    fun discardCurrentChain() = lock.withLock {
+        while (true) {
+            val job = jobs.peekFirst() ?: break
+            if (job !is VideoJob.Frame && job != VideoJob.Resync) break
+            accountRemoval(jobs.removeFirst())
         }
     }
 
-    @Synchronized fun discardFrames() {
-        jobs.removeIf { it is VideoJob.Frame || it is VideoJob.Resync }
+    private fun discardFramesLocked() {
+        val iterator = jobs.iterator()
+        while (iterator.hasNext()) {
+            val job = iterator.next()
+            if (job is VideoJob.Frame || job == VideoJob.Resync) iterator.remove()
+        }
+        pendingFrames = 0
+        pendingBytes = 0L
     }
 
-    fun poll(timeoutMillis: Long): VideoJob? = jobs.poll(timeoutMillis, TimeUnit.MILLISECONDS)
+    fun discardFrames() = lock.withLock { discardFramesLocked() }
+
+    fun poll(timeoutMillis: Long): VideoJob? {
+        // Like LinkedBlockingQueue.poll(timeout), acquiring/waiting is interruptible.
+        lock.lockInterruptibly()
+        try {
+            var remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+            while (jobs.isEmpty()) {
+                if (remaining <= 0L) return null
+                remaining = available.awaitNanos(remaining)
+            }
+            return jobs.removeFirst().also(::accountRemoval)
+        } finally {
+            lock.unlock()
+        }
+    }
 
     /** Removes and returns every queued job, for a worker that is shutting down. */
-    @Synchronized fun drain(): List<VideoJob> = ArrayList<VideoJob>().also { jobs.drainTo(it) }
+    fun drain(): List<VideoJob> = lock.withLock {
+        ArrayList(jobs).also {
+            jobs.clear()
+            pendingFrames = 0
+            pendingBytes = 0L
+        }
+    }
 }
 
 /** Drain output while waiting for input: full output buffers can otherwise starve input forever. Video and audio decoders share it. */

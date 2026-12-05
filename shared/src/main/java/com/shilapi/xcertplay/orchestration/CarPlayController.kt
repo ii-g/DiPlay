@@ -647,7 +647,11 @@ class CarPlayController(
     }
 
     /** A queued move that a newer move of the same fingers may still overwrite. */
-    private class PendingMove(val session: AirPlaySession, var contacts: List<AirPlayContact>)
+    private class PendingMove(
+        val session: AirPlaySession,
+        var contacts: List<AirPlayContact>,
+        var queuedNs: Long,
+    )
 
     private val touchLock = Any()
     private var lastTouch: List<AirPlayContact>? = null
@@ -662,22 +666,35 @@ class CarPlayController(
         val session = activeSession ?: return false
         return try {
             synchronized(touchLock) {
-                val isMove = contacts.isNotEmpty() && contacts.all { it.down } &&
-                    lastTouch?.filter { it.down }?.map { it.id }?.toSet() == contacts.map { it.id }.toSet()
+                val previous = lastTouch
+                // The common one-finger drag needs no temporary lists or sets.
+                val isMove = if (contacts.size == 1 && previous?.size == 1) {
+                    val current = contacts[0]
+                    val before = previous[0]
+                    current.down && before.down && current.id == before.id
+                } else contacts.isNotEmpty() && contacts.all { it.down } &&
+                    previous?.filter { it.down }?.map { it.id }?.toSet() == contacts.map { it.id }.toSet()
                 lastTouch = contacts
                 val pending = pendingMove
+                val queuedNs = System.nanoTime()
                 if (isMove && pending != null && pending.session === session) {
                     pending.contacts = contacts
+                    pending.queuedNs = queuedNs
                     return true
                 }
                 if (!isMove) {
                     pendingMove = null
-                    touchExecutor.execute { session.sendTouch(contacts) }
+                    touchExecutor.execute {
+                        com.shilapi.xcertplay.media.TouchLatencyProbe.onQueueWait(System.nanoTime() - queuedNs)
+                        session.sendTouch(contacts)
+                    }
                 } else {
-                    val move = PendingMove(session, contacts)
+                    val move = PendingMove(session, contacts, queuedNs)
                     touchExecutor.execute {
                         val latest = synchronized(touchLock) {
                             if (pendingMove === move) pendingMove = null
+                            // Measure from the newest coalesced move, not the obsolete first position.
+                            com.shilapi.xcertplay.media.TouchLatencyProbe.onQueueWait(System.nanoTime() - move.queuedNs)
                             move.contacts
                         }
                         session.sendTouch(latest)
