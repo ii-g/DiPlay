@@ -1663,8 +1663,11 @@ private class VideoDecoder(
     private fun queuedSlotOf(presentationUs: Long): Int =
         queuedPresentationUs.indices.firstOrNull { queuedPresentationUs[it] == presentationUs } ?: -1
 
+    // Only the decoder worker calls this drain path; the dedicated output thread owns its own BufferInfo.
+    private val workerOutputInfo = MediaCodec.BufferInfo()
+
     private fun drainOutput(codec: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
+        val info = workerOutputInfo
         while (running) {
             if (!handleOutput(codec, codec.dequeueOutputBuffer(info, 0), info)) return
         }

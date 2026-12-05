@@ -662,8 +662,14 @@ class CarPlayController(
         val session = activeSession ?: return false
         return try {
             synchronized(touchLock) {
-                val isMove = contacts.isNotEmpty() && contacts.all { it.down } &&
-                    lastTouch?.filter { it.down }?.map { it.id }?.toSet() == contacts.map { it.id }.toSet()
+                val previous = lastTouch
+                // The common one-finger drag needs no temporary lists or sets.
+                val isMove = if (contacts.size == 1 && previous?.size == 1) {
+                    val current = contacts[0]
+                    val before = previous[0]
+                    current.down && before.down && current.id == before.id
+                } else contacts.isNotEmpty() && contacts.all { it.down } &&
+                    previous?.filter { it.down }?.map { it.id }?.toSet() == contacts.map { it.id }.toSet()
                 lastTouch = contacts
                 val pending = pendingMove
                 if (isMove && pending != null && pending.session === session) {
