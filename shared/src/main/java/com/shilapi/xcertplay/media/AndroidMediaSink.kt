@@ -1567,11 +1567,14 @@ private class VideoDecoder(
     }
 
     private fun feed(nalus: ByteArray, receivedNs: Long, presentNs: Long = 0L) {
-        val annexB = MediaCodecSupport.toAnnexB(nalus)
         val config = lastConfig ?: return
         if (outputSurface == null) return
-        if (annexB.isEmpty()) { recover("invalid video access unit"); return }
-        if (!referenceChain.accepts(annexB, config.codec)) {
+        val annexBSize = MediaCodecSupport.annexBSize(nalus)
+        if (annexBSize == 0) { recover("invalid video access unit"); return }
+        // Preserve the existing random-access check while recovering. Steady-state frames
+        // need no temporary Annex B array: convert directly into the codec's input buffer.
+        val checkedAnnexB = if (referenceChain.needsKeyFrame) MediaCodecSupport.toAnnexB(nalus) else null
+        if (checkedAnnexB != null && !referenceChain.accepts(checkedAnnexB, config.codec)) {
             requestKeyFrameIfDue()
             return
         }
@@ -1590,7 +1593,7 @@ private class VideoDecoder(
             submittedFrameLogged = true
             Log.i(
                 TAG,
-                "video decoder first input avcc=${nalus.size} annexB=${annexB.size}",
+                "video decoder first input avcc=${nalus.size} annexB=$annexBSize",
             )
         }
         val index = DecoderInputPump.acquire(
@@ -1605,8 +1608,9 @@ private class VideoDecoder(
         }
         val input = checkNotNull(codec.getInputBuffer(index)) { "Decoder input buffer unavailable" }
         input.clear()
-        if (annexB.size <= input.remaining()) {
-            input.put(annexB)
+        if (annexBSize <= input.remaining()) {
+            if (checkedAnnexB != null) input.put(checkedAnnexB)
+            else MediaCodecSupport.putValidatedAnnexB(nalus, input)
             // A paced frame carries its local time; MediaCodec returns it with the decoded output.
             val presentationUs = if (presentNs > 0) presentNs / 1000 else System.nanoTime() / 1000
             // Recorded before queueing: the output thread may dequeue the frame as soon as it is queued.
@@ -1629,7 +1633,7 @@ private class VideoDecoder(
                 }
                 queuedSlot = (queuedSlot + 1) % queuedPresentationUs.size
             }
-            codec.queueInputBuffer(index, 0, annexB.size, presentationUs, 0)
+            codec.queueInputBuffer(index, 0, annexBSize, presentationUs, 0)
             referenceChain.onQueued()
         } else {
             recover("video frame exceeded codec input capacity")

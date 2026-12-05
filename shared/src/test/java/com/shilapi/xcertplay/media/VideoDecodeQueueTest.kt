@@ -85,6 +85,52 @@ class VideoDecodeQueueTest {
         assertNull(noByteBudget.poll(0))
     }
 
+    @Test fun accountingReleasesCapacityOnPollDiscardAndDrain() {
+        val queue = VideoDecodeQueue(maxFrames = 2, maxBytes = 6)
+        val a = VideoJob.Frame(ByteArray(3))
+        val b = VideoJob.Frame(ByteArray(3))
+        val control = VideoJob.SurfaceChanged(null)
+        queue.offer(a)
+        queue.offer(b)
+        assertSame(a, queue.poll(0))
+        queue.offer(a)
+        assertSame(b, queue.poll(0))
+        queue.offer(control)
+        queue.offer(b)
+        queue.discardCurrentChain()
+        queue.offer(a)
+        assertSame(control, queue.poll(0))
+        assertSame(b, queue.poll(0))
+        assertSame(a, queue.poll(0))
+        queue.offer(a)
+        queue.offer(control)
+        queue.offer(b)
+        queue.discardFrames()
+        queue.offer(a)
+        queue.offer(b)
+        assertEquals(listOf(control, a, b), queue.drain())
+        queue.offer(a)
+        queue.offer(b)
+        assertEquals(listOf(a, b), queue.drain())
+    }
+
+    @Test fun blockedPollWakesAndAccountsForTheRemovedFrame() {
+        val queue = VideoDecodeQueue(maxFrames = 1, maxBytes = 3)
+        val frame = VideoJob.Frame(ByteArray(3))
+        val consumer = java.util.concurrent.FutureTask { queue.poll(2_000) }
+        val thread = Thread(consumer).apply { start() }
+        try {
+            queue.offer(frame)
+            assertSame(frame, consumer.get(3, java.util.concurrent.TimeUnit.SECONDS))
+            queue.offer(frame)
+            assertSame(frame, queue.poll(0))
+            assertNull(queue.poll(0))
+        } finally {
+            thread.interrupt()
+            thread.join(3_000)
+        }
+    }
+
     @Test fun fullOutputMustBeDrainedWhileRetryingTheSameInput() {
         var heldOutputs = 2
         var dequeues = 0
